@@ -1,0 +1,7 @@
+# 忽略日志和缓存
+logs/
+__pycache__/
+
+#忽略训练数据
+checkpoint/
+

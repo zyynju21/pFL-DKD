@@ -1,0 +1,169 @@
+import torch
+import numpy as np
+import os, sys, os.path
+
+os.environ["OMP_NUM_THREADS"] = "1"
+from tensorboardX import SummaryWriter
+import pickle
+from torch import nn
+import hashlib
+import argparse
+
+
+# from models import CNNFemnist,ResNet18,ShuffLeNet
+from models import ResNet18, ResNet18_shallow
+from sampling import LocalDataset, LocalDataloaders, partition_data
+from option import args_parser
+
+from Server.ServerFedAvg import ServerFedAvg
+from Server.ServerFedProx import ServerFedProx
+from Server.ServerFedMD import ServerFedMD
+from Server.ServerFedProto import ServerFedProto
+from Server.ServerFedGMKD import ServerFedGMKD
+from Server.ServerPFL_DKD import ServerPFL_DKD
+
+
+if __name__ == "__main__":
+    print(torch.__version__)
+    torch.cuda.is_available()
+    np.set_printoptions(threshold=np.inf)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(device.type)
+
+    args = args_parser()
+    print(args)
+    args_hash = ""
+    for k, v in vars(args).items():
+        if k == "eval_only":
+            continue
+        args_hash += str(k) + str(v)
+
+    args_hash = hashlib.sha256(args_hash.encode()).hexdigest()
+
+    train_dataset, testset, dict_users, dict_users_test = partition_data(
+        n_users=args.num_clients,
+        alpha=args.beta,
+        rand_seed=args.seed,
+        dataset=str(args.dataset),
+    )
+
+    ### fungi
+    Loaders_train = LocalDataloaders(
+        train_dataset, dict_users, args.batch_size, ShuffleorNot=True, frac=args.part
+    )
+    Loaders_test = LocalDataloaders(
+        testset, dict_users_test, args.batch_size, ShuffleorNot=True, frac=args.part * 2
+    )
+
+    global_loader_test = torch.utils.data.DataLoader(
+        testset, batch_size=args.batch_size, shuffle=True, num_workers=2
+    )
+
+    ### 计算每个客户端中每个类别的样本数量
+    for idx in range(args.num_clients):
+        counts = [0] * args.num_classes
+        for batch_idx, (X, y) in enumerate(Loaders_train[idx]):
+            batch = len(y)
+            y = np.array(y)
+            for i in range(batch):
+                counts[int(y[i])] += 1
+        print("Client {} data distribution:".format(idx))
+        print(counts)
+
+    logger = SummaryWriter("./logs")
+    checkpoint_dir = "./checkpoint/" + args.dataset + "/"
+    if not os.path.exists(checkpoint_dir):
+        os.makedirs(checkpoint_dir)
+    with open(checkpoint_dir + "args.pkl", "wb") as fp:
+        pickle.dump(args, fp)
+    print("Checkpoint dir:", checkpoint_dir)
+
+    print(args.model)
+
+    if args.alg == "FedGMKD":
+        global_model = ResNet18(
+            args, code_length=args.code_len, num_classes=args.num_classes
+        )
+    elif args.alg == "PFL_DKD":
+        global_model = ResNet18_shallow(
+            args, code_length=args.code_len, num_classes=args.num_classes
+        )
+
+    print(
+        "# model parameters:", sum(param.numel() for param in global_model.parameters())
+    )
+    # global_model = nn.DataParallel(global_model)
+    global_model.to(device)
+
+    if args.alg == "FedAvg":
+        server = ServerFedAvg(
+            args,
+            global_model,
+            Loaders_train,
+            Loaders_test,
+            global_loader_test,
+            logger,
+            device,
+        )
+    if args.alg == "FedProx":
+        server = ServerFedProx(
+            args,
+            global_model,
+            Loaders_train,
+            Loaders_test,
+            global_loader_test,
+            logger,
+            device,
+        )
+    if args.alg == "FedMD":
+        server = ServerFedMD(
+            args,
+            global_model,
+            Loaders_train,
+            Loaders_test,
+            global_loader_test,
+            testset,
+            logger,
+            device,
+        )
+    if args.alg == "FedProto":
+        server = ServerFedProto(
+            args,
+            global_model,
+            Loaders_train,
+            Loaders_test,
+            global_loader_test,
+            logger,
+            device,
+        )
+    if args.alg == "FedGMKD":
+        server = ServerFedGMKD(
+            args,
+            global_model,
+            Loaders_train,
+            Loaders_test,
+            global_loader_test,
+            logger,
+            device,
+        )
+    if args.alg == "PFL_DKD":
+        server = ServerPFL_DKD(
+            args,
+            global_model,
+            Loaders_train,
+            Loaders_test,
+            global_loader_test,
+            logger,
+            device,
+        )
+
+    server.Create_Clints()
+    server.train()
+
+    logger.close()
+    print(args)
+    save_path = checkpoint_dir + args_hash + ".pth"
+    if args.save_model == True:
+        server.Save_CheckPoint(save_path)
+        print("Model is saved on: ")
+        print(save_path)
